@@ -1,0 +1,24 @@
+name: Setup Node Buildkite Plugin
+description: Install Node.js via mise, set up npm, pnpm, or Yarn, and cache packages with Buildkite Cache.
+author: https://github.com/buildkite
+requirements:
+  - curl
+  - tar
+configuration:
+  additionalProperties: false
+  properties:
+    version:
+      type: string
+      description: Node version to install, for example 24.11.1, 24, or lts.
+    version-file:
+      type: string
+      description: Path to a file containing the Node version, such as .nvmrc, .node-version, or package.json (engines.node). Relative paths are resolved from dir.
+    dir:
+      type: string
+      description: Directory where version and package manager discovery runs. Relative paths are resolved from the checkout, which is the default. It doesn't change where the command runs.
+    mise-version:
+      type: string
+      description: Version of mise to install, for example 2026.12.5 or latest. When unset, setup-node uses the mise on the PATH, or installs the latest when there's none.
+    buildkite-cache:
+      type: boolean
+      description: Restore the package manager's cache from Buildkite Cache, and save it after the command succeeds. Also caches the Node toolchain when setup-node installs it into its own cache directory. Defaults to true on Buildkite hosted agents and false elsewhere. Needs Buildkite agent v4.0.3 or later.

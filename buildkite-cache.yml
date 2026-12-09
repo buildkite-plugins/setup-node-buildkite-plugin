@@ -1,0 +1,64 @@
+# Buildkite Cache configuration used by the buildkite-cache option.
+#
+# The hooks run `buildkite-agent cache restore` and `cache save` from the
+# plugin's agent-private cache root (.setup-node-buildkite-cache/<agent name>
+# beside the checkout), so target paths are relative to it and the same on
+# every agent. pre-command picks which of these caches apply to the job and
+# exports the values the keys use:
+#
+# - SETUP_NODE_VERSION: the Node version.
+# - SETUP_NODE_PLATFORM: OS, CPU architecture, and libc, such as linux-x64 or
+#   linux-arm64-musl.
+# - SETUP_NODE_LOCK_HASH: a hash of the lockfile.
+#
+# At most one package manager cache applies to a job: the one for the package
+# manager the lockfile (or packageManager in package.json) names.
+caches:
+  # Only used when setup-node keeps mise's data in this root and has to install
+  # Node. pre-command points npm's global prefix outside it, so `npm install
+  # --global` can't add packages to the saved entry.
+  - name: setup_node_toolchain
+    cache_key:
+      - setup_node_toolchain_v1
+      - env: SETUP_NODE_VERSION
+      - env: SETUP_NODE_PLATFORM
+    target_paths:
+      - mise/installs/node
+
+  # The package managers' download caches and stores, not node_modules: they
+  # work with `npm ci` (which deletes node_modules), with every workspace of a
+  # monorepo, and across Node versions. Each falls back to the newest entry for
+  # the same platform, so a lockfile change starts warm and only fetches what
+  # changed. Saved entries are immutable, so a fallback entry carries packages
+  # the new lockfile no longer uses; bump the version part to start over.
+  - name: setup_node_npm
+    cache_key:
+      - setup_node_npm_v1
+      - env: SETUP_NODE_PLATFORM
+        fallback_limit: true
+      - env: SETUP_NODE_LOCK_HASH
+    target_paths:
+      - npm
+
+  # pnpm's content-addressable store. It sits beside the checkout on the same
+  # file system, so pnpm hard-links from it instead of copying.
+  - name: setup_node_pnpm
+    cache_key:
+      - setup_node_pnpm_v1
+      - env: SETUP_NODE_PLATFORM
+        fallback_limit: true
+      - env: SETUP_NODE_LOCK_HASH
+    target_paths:
+      - pnpm/store
+
+  # Yarn 2+'s global folder, whose cache Yarn uses unless the project turns
+  # enableGlobalCache off. Yarn 1 isn't cached: its cache holds every package
+  # unpacked, which restores slower than Yarn downloads it.
+  - name: setup_node_yarn
+    cache_key:
+      - setup_node_yarn_v1
+      - env: SETUP_NODE_PLATFORM
+        fallback_limit: true
+      - env: SETUP_NODE_LOCK_HASH
+    target_paths:
+      - yarn

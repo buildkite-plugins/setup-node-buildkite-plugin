@@ -1,0 +1,645 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "~~~ :nodejs: Setup Node"
+
+CACHE_CONFIG_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/buildkite-cache.yml"
+
+plugin_cfg() {
+  local normalized_key
+  local var_name
+
+  normalized_key="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr '-' '_')"
+  for var_name in "BUILDKITE_PLUGIN_SETUP_NODE_${normalized_key}" "BUILDKITE_PLUGIN__${normalized_key}" "BUILDKITE_PLUGIN_${normalized_key}"; do
+    if [ -n "${!var_name:-}" ]; then
+      printf '%s' "${!var_name}"
+      return
+    fi
+  done
+}
+
+append_to_buildkite_env() {
+  if [ -n "${BUILDKITE_ENV_FILE:-}" ]; then
+    printf '%s\n' "$1" >> "$BUILDKITE_ENV_FILE"
+  fi
+}
+
+export_value() {
+  export "${1}=${2}"
+  append_to_buildkite_env "$(printf 'export %s=%q' "$1" "$2")"
+}
+
+apply_shell_exports() {
+  local line
+
+  while IFS= read -r line; do
+    if [ -n "$line" ]; then
+      append_to_buildkite_env "$line"
+      eval "$line"
+    fi
+  done <<< "$1"
+}
+
+# Prints the first 16 hex digits of the SHA-256 of stdin.
+short_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -c1-16
+  else
+    shasum -a 256 | cut -c1-16
+  fi
+}
+
+resolve_directories() {
+  local dir_cfg
+
+  CHECKOUT_DIRECTORY="$(cd "${BUILDKITE_BUILD_CHECKOUT_PATH:-$PWD}" && pwd)"
+  dir_cfg="$(plugin_cfg dir)"
+  if [ -z "$dir_cfg" ]; then
+    WORKING_DIRECTORY="$CHECKOUT_DIRECTORY"
+    return
+  fi
+
+  # A relative dir is relative to the checkout, like the step's command.
+  if [ "${dir_cfg#/}" = "$dir_cfg" ]; then
+    dir_cfg="${CHECKOUT_DIRECTORY}/${dir_cfg}"
+  fi
+  if [ ! -d "$dir_cfg" ]; then
+    echo "dir does not exist: $dir_cfg" >&2
+    exit 1
+  fi
+  WORKING_DIRECTORY="$(cd "$dir_cfg" && pwd)"
+}
+
+# Prints dir and each parent up to the checkout, nearest first.
+search_dirs() {
+  local search="$WORKING_DIRECTORY"
+
+  while :; do
+    printf '%s\n' "$search"
+    if [ "$search" = "$CHECKOUT_DIRECTORY" ] || [ "$search" = "/" ]; then
+      return
+    fi
+    search="$(dirname "$search")"
+  done
+}
+
+# Buildkite Cache is on by default on hosted agents and opt-in elsewhere.
+buildkite_cache_requested() {
+  local value
+
+  value="$(plugin_cfg buildkite-cache)"
+  case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in
+    "") [ "${BUILDKITE_COMPUTE_TYPE:-self-hosted}" = "hosted" ] ;;
+    0|false|no|off) return 1 ;;
+    1|true|yes|on) return 0 ;;
+    *)
+      echo "Invalid boolean value for buildkite-cache: ${value}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# Agents from v3.119.0 have a `cache` command, but with other flags and config,
+# so check the version rather than the command.
+agent_supports_buildkite_cache() {
+  local version
+
+  command -v buildkite-agent >/dev/null 2>&1 || return 1
+  version="$(buildkite-agent --version 2>/dev/null | sed -nE 's/.*version ([0-9]+)\.([0-9]+)\.([0-9]+).*/\1 \2 \3/p')"
+  [ -n "$version" ] && awk '{ exit !($1 > 4 || ($1 == 4 && ($2 > 0 || $3 >= 3))) }' <<< "$version"
+}
+
+# Decides whether this job uses Buildkite Cache and logs why in one line. When
+# it's on, BUILDKITE_CACHE_ROOT is the agent-private directory that holds the
+# cached directories. A restore deletes each target before extracting, so the
+# root sits beside the checkout in a directory named after the agent: an agent
+# runs one job at a time, so no other job uses it.
+decide_buildkite_cache() {
+  BUILDKITE_CACHE_ENABLED=false
+  BUILDKITE_CACHE_ROOT=""
+
+  if ! buildkite_cache_requested; then
+    echo "Not using Buildkite Cache: buildkite-cache is off"
+    return
+  fi
+  if ! agent_supports_buildkite_cache; then
+    echo "Not using Buildkite Cache: buildkite-agent cache needs agent v4.0.3 or later"
+    return
+  fi
+  if [ -z "${BUILDKITE_AGENT_NAME:-}" ]; then
+    echo "Not using Buildkite Cache: BUILDKITE_AGENT_NAME is not set"
+    return
+  fi
+
+  BUILDKITE_CACHE_ENABLED=true
+  BUILDKITE_CACHE_ROOT="$(dirname "$(cd "$CHECKOUT_DIRECTORY" && pwd -P)")/.setup-node-buildkite-cache/${BUILDKITE_AGENT_NAME//\//_}"
+  mkdir -p "$BUILDKITE_CACHE_ROOT"
+  echo "Using Buildkite Cache with the agent-private root ${BUILDKITE_CACHE_ROOT}"
+}
+
+# PLUGIN_ROOT holds what setup-node creates: the Buildkite Cache root when it's
+# on, otherwise a directory under XDG_DATA_HOME or HOME. MISE_DATA_DIR from the
+# environment always wins for mise.
+resolve_plugin_root_and_mise_dir() {
+  local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+
+  if [ "$BUILDKITE_CACHE_ENABLED" = true ]; then
+    PLUGIN_ROOT="$BUILDKITE_CACHE_ROOT"
+  else
+    PLUGIN_ROOT="${data_home}/setup-node-buildkite-plugin"
+  fi
+
+  if [ -n "${MISE_DATA_DIR:-}" ]; then
+    MISE_DIR="$MISE_DATA_DIR"
+  elif [ "$BUILDKITE_CACHE_ENABLED" = true ]; then
+    MISE_DIR="${BUILDKITE_CACHE_ROOT}/mise"
+  else
+    MISE_DIR="${data_home}/mise"
+  fi
+}
+
+detect_platform() {
+  local os
+  local arch
+  local libc=""
+
+  case "$(uname -s)" in
+    Linux) os="linux" ;;
+    Darwin) os="macos" ;;
+    *)
+      echo "Unsupported OS: $(uname -s)" >&2
+      exit 1
+      ;;
+  esac
+
+  case "$(uname -m)" in
+    x86_64|amd64) arch="x64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *)
+      echo "Unsupported architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  # musl ldd reports its version with a nonzero exit status.
+  if [ "$os" = "linux" ] && command -v ldd >/dev/null 2>&1 && grep -qi musl <<< "$(ldd --version 2>&1 || true)"; then
+    libc="-musl"
+  fi
+
+  printf '%s' "${os}-${arch}${libc}"
+}
+
+# Uses the mise on the PATH unless mise-version is set or there's none, in
+# which case it installs mise into MISE_DIR/bin.
+setup_mise() {
+  local requested
+  local version
+  local installed=""
+  local archive
+  local url
+
+  requested="$(plugin_cfg mise-version)"
+  if [ -z "$requested" ] && command -v mise >/dev/null 2>&1; then
+    MISE_BINARY="$(command -v mise)"
+    echo "Using mise from the PATH: ${MISE_BINARY}"
+    return
+  fi
+
+  MISE_BINARY="${MISE_DIR}/bin/mise"
+  version="${requested:-latest}"
+  if [ "$version" = "latest" ]; then
+    version="$(curl -fsSL https://mise.jdx.dev/VERSION | tr -d '\r\n')"
+  fi
+  version="${version#v}"
+
+  if [ -x "$MISE_BINARY" ]; then
+    installed="$("$MISE_BINARY" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  fi
+  if [ "$installed" != "$version" ]; then
+    url="https://github.com/jdx/mise/releases/download/v${version}/mise-v${version}-${PLATFORM}.tar.gz"
+    echo "Downloading mise v${version} for ${PLATFORM}"
+    archive="$(mktemp -d)"
+    curl -fsSL "$url" | tar -xz -C "$archive"
+    mkdir -p "${MISE_DIR}/bin"
+    mv "${archive}/mise/bin/mise" "$MISE_BINARY"
+    rm -rf "$archive"
+  fi
+  echo "Using mise ${version} in ${MISE_DIR}/bin"
+}
+
+run_mise() {
+  (
+    cd "$WORKING_DIRECTORY"
+    env MISE_DATA_DIR="$MISE_DIR" MISE_TRUSTED_CONFIG_PATHS="$CHECKOUT_DIRECTORY" MISE_YES=1 "$MISE_BINARY" "$@"
+  )
+}
+
+# Maps a version from .nvmrc, .node-version, or the plugin config to one mise
+# understands: lts/* is lts, node is latest, and a leading v is dropped.
+normalize_node_version() {
+  local version="$1"
+
+  case "$version" in
+    "lts/*") printf 'lts' ;;
+    node|stable|current) printf 'latest' ;;
+    *) printf '%s' "${version#v}" ;;
+  esac
+}
+
+parse_plain_version_file() {
+  sed -nE '/^[[:space:]]*(#|$)/d; s/^[[:space:]]*//; s/[[:space:]]*(#.*)?$//; p; q' "$1"
+}
+
+# Prints the value of a top-level string field of a package.json, such as
+# packageManager. Doesn't need Node, which may not be installed yet.
+package_json_string() {
+  tr -d '\r\n' < "$2" | sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p"
+}
+
+# Prints the version engines.node asks for when it names one release line or
+# version: 22, 22.x, 22.11.0, ^22.11.0, or ~22.11.0. Other ranges, such as
+# >=18, print nothing.
+parse_package_json_engines() {
+  local range
+
+  range="$(tr -d '\r\n' < "$1" | sed -nE 's/.*"engines"[[:space:]]*:[[:space:]]*\{([^}]*)\}.*/\1/p' |
+    sed -nE 's/.*"node"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p')"
+  range="$(printf '%s' "$range" | tr -d '[:space:]')"
+  case "$range" in
+    ^[0-9]*) range="${range#^}"; range="${range%%.*}" ;;
+    ~[0-9]*) range="${range#\~}"; range="$(printf '%s' "$range" | cut -d. -f1-2)" ;;
+  esac
+  range="${range#v}"
+  range="${range%.x}"
+  range="${range%.x}"
+  if [[ "$range" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+    printf '%s' "$range"
+  fi
+}
+
+# Prints "<version>\t<path>" for Node from a mise config file in the checkout.
+resolve_node_from_mise_config() {
+  run_mise ls --current --json node 2>/dev/null | awk -v checkout="${CHECKOUT_DIRECTORY}/" '
+    function extract_value(line, key) {
+      sub(".*\"" key "\":[[:space:]]*\"", "", line)
+      sub("\".*", "", line)
+      return line
+    }
+    /"version":/ { version = extract_value($0, "version") }
+    /"path":/ {
+      path = extract_value($0, "path")
+      if (version != "" && index(path, checkout) == 1) {
+        printf "%s\t%s\n", version, path
+        exit
+      }
+    }
+  '
+}
+
+# Sets NODE_VERSION, NODE_MISE_TARGET, and NODE_VERSION_SOURCE. NODE_VERSION is
+# empty when nothing asks for a version.
+resolve_node_version() {
+  local value
+  local file
+  local search
+  local candidate
+
+  NODE_MISE_TARGET=""
+  value="$(plugin_cfg version)"
+  if [ -n "$value" ]; then
+    NODE_VERSION="$(normalize_node_version "$value")"
+    NODE_VERSION_SOURCE="plugin version configuration"
+    return
+  fi
+
+  file="$(plugin_cfg version-file)"
+  if [ -n "$file" ]; then
+    if [ "${file#/}" = "$file" ]; then
+      file="${WORKING_DIRECTORY}/${file}"
+    fi
+    if [ ! -f "$file" ]; then
+      echo "version-file does not exist: $file" >&2
+      exit 1
+    fi
+    if [ "$(basename "$file")" = package.json ]; then
+      value="$(parse_package_json_engines "$file")"
+    else
+      value="$(parse_plain_version_file "$file")"
+    fi
+    if [ -z "$value" ]; then
+      echo "Could not determine Node version from version-file: $file" >&2
+      exit 1
+    fi
+    NODE_VERSION="$(normalize_node_version "$value")"
+    NODE_VERSION_SOURCE="$file"
+    return
+  fi
+
+  candidate="$(resolve_node_from_mise_config || true)"
+  if [ -n "$candidate" ]; then
+    IFS=$'\t' read -r NODE_VERSION NODE_VERSION_SOURCE <<< "$candidate"
+    NODE_MISE_TARGET="node"
+    return
+  fi
+
+  while IFS= read -r search; do
+    for file in "${search}/.node-version" "${search}/.nvmrc"; do
+      if [ -f "$file" ]; then
+        value="$(parse_plain_version_file "$file")"
+        if [ -n "$value" ]; then
+          NODE_VERSION="$(normalize_node_version "$value")"
+          NODE_VERSION_SOURCE="$file"
+          return
+        fi
+      fi
+    done
+    file="${search}/package.json"
+    if [ -f "$file" ]; then
+      value="$(parse_package_json_engines "$file")"
+      if [ -n "$value" ]; then
+        NODE_VERSION="$value"
+        NODE_VERSION_SOURCE="${file} (engines.node)"
+        return
+      fi
+    fi
+  done < <(search_dirs)
+
+  NODE_VERSION=""
+  NODE_VERSION_SOURCE=""
+}
+
+# Reports whether the node on the PATH is the requested version. A partial
+# version such as 24 matches any 24.x release. A mise shim is checked against
+# the data dir this hook exports, without installing anything.
+node_on_path_matches() {
+  local version
+
+  command -v node >/dev/null 2>&1 || return 1
+  version="$(MISE_DATA_DIR="$MISE_DIR" MISE_NOT_FOUND_AUTO_INSTALL=false node --version 2>/dev/null)" || return 1
+  version="${version#v}"
+  [ -z "$NODE_VERSION" ] || [ "$version" = "$NODE_VERSION" ] || [[ "$version" == "${NODE_VERSION}".* ]]
+}
+
+# Finds the lockfile for dir: the nearest one in dir or a parent, up to the
+# checkout, which is the workspace root in a monorepo. Sets LOCKFILE,
+# PACKAGE_MANAGER (npm, pnpm, yarn, or empty), and PACKAGE_MANAGER_SPEC, the
+# packageManager field from package.json beside the lockfile, or in dir when
+# there's no lockfile.
+detect_package_manager() {
+  local search
+  local name
+  local package_json="${WORKING_DIRECTORY}/package.json"
+
+  LOCKFILE=""
+  PACKAGE_MANAGER=""
+  PACKAGE_MANAGER_SPEC=""
+
+  while IFS= read -r search; do
+    for name in pnpm-lock.yaml yarn.lock package-lock.json npm-shrinkwrap.json bun.lock bun.lockb; do
+      if [ -f "${search}/${name}" ]; then
+        LOCKFILE="${search}/${name}"
+        package_json="${search}/package.json"
+        break 2
+      fi
+    done
+  done < <(search_dirs)
+
+  if [ -f "$package_json" ]; then
+    PACKAGE_MANAGER_SPEC="$(package_json_string packageManager "$package_json")"
+  fi
+
+  case "${PACKAGE_MANAGER_SPEC%%@*}" in
+    npm|pnpm|yarn) PACKAGE_MANAGER="${PACKAGE_MANAGER_SPEC%%@*}" ;;
+    *)
+      case "$(basename "$LOCKFILE")" in
+        pnpm-lock.yaml) PACKAGE_MANAGER=pnpm ;;
+        yarn.lock) PACKAGE_MANAGER=yarn ;;
+        package-lock.json|npm-shrinkwrap.json) PACKAGE_MANAGER=npm ;;
+      esac
+      ;;
+  esac
+}
+
+# Sets PACKAGE_CACHE_NAME, PACKAGE_CACHE_DIR, and PACKAGE_CACHE_VAR: the
+# Buildkite Cache entry for the package manager, the directory in the
+# agent-private root it holds, and the variable that points the package
+# manager there. Directories the environment or project config already set may
+# be shared, so they aren't cached.
+select_package_cache() {
+  PACKAGE_CACHE_NAME=""
+  PACKAGE_CACHE_DIR=""
+  PACKAGE_CACHE_VAR=""
+  PACKAGE_CACHE_VALUE=""
+
+  if [ "$BUILDKITE_CACHE_ENABLED" != true ] || [ -z "$PACKAGE_MANAGER" ]; then
+    return
+  fi
+  if [ -z "$LOCKFILE" ]; then
+    echo "Not caching ${PACKAGE_MANAGER} packages in Buildkite Cache: no lockfile in ${WORKING_DIRECTORY} or its parents"
+    return
+  fi
+
+  case "$PACKAGE_MANAGER" in
+    npm)
+      if [ -n "${npm_config_cache:-}${NPM_CONFIG_CACHE:-}" ]; then
+        echo "Not caching npm packages in Buildkite Cache: npm_config_cache is set"
+        return
+      fi
+      PACKAGE_CACHE_VAR=npm_config_cache
+      PACKAGE_CACHE_VALUE="${BUILDKITE_CACHE_ROOT}/npm"
+      PACKAGE_CACHE_DIR="$PACKAGE_CACHE_VALUE"
+      ;;
+    pnpm)
+      if [ -n "${PNPM_HOME:-}${npm_config_store_dir:-}${NPM_CONFIG_STORE_DIR:-}${pnpm_config_store_dir:-}" ]; then
+        echo "Not caching the pnpm store in Buildkite Cache: PNPM_HOME or store-dir is set"
+        return
+      fi
+      # pnpm puts its store in $PNPM_HOME/store unless store-dir says otherwise.
+      PACKAGE_CACHE_VAR=PNPM_HOME
+      PACKAGE_CACHE_VALUE="${BUILDKITE_CACHE_ROOT}/pnpm"
+      PACKAGE_CACHE_DIR="${PACKAGE_CACHE_VALUE}/store"
+      ;;
+    yarn)
+      # Yarn 2+ lockfiles start with __metadata. Yarn 1 caches every package
+      # unpacked, including each platform's optional packages, which takes
+      # longer to restore than to download.
+      if ! grep -q '^__metadata:' "$LOCKFILE"; then
+        echo "Not caching Yarn 1 packages in Buildkite Cache: its unpacked cache restores slower than it downloads"
+        return
+      fi
+      if [ -n "${YARN_GLOBAL_FOLDER:-}" ]; then
+        echo "Not caching Yarn packages in Buildkite Cache: YARN_GLOBAL_FOLDER is set"
+        return
+      fi
+      # The cache folder is the project's own .yarn/cache when
+      # enableGlobalCache is off, so point the global folder instead.
+      PACKAGE_CACHE_VAR=YARN_GLOBAL_FOLDER
+      PACKAGE_CACHE_VALUE="${BUILDKITE_CACHE_ROOT}/yarn"
+      PACKAGE_CACHE_DIR="$PACKAGE_CACHE_VALUE"
+      ;;
+  esac
+  PACKAGE_CACHE_NAME="setup_node_${PACKAGE_MANAGER}"
+}
+
+# Adds the toolchain cache, which holds mise's installs/node. It only covers a
+# mise data dir in the agent-private root, and only when this job has to
+# install Node there.
+select_toolchain_cache() {
+  TOOLCHAIN_CACHED=false
+  if [ "$BUILDKITE_CACHE_ENABLED" != true ] || [ "$NODE_FROM_PATH" = true ]; then
+    return
+  fi
+  if [ "$MISE_DIR" != "${BUILDKITE_CACHE_ROOT}/mise" ]; then
+    echo "Not caching the Node toolchain in Buildkite Cache: mise's data dir ${MISE_DIR} comes from MISE_DATA_DIR"
+    return
+  fi
+  if [ -x "${MISE_DIR}/installs/node/${NODE_VERSION}/bin/node" ]; then
+    echo "Not caching the Node toolchain in Buildkite Cache: Node ${NODE_VERSION} is already installed"
+    return
+  fi
+  TOOLCHAIN_CACHED=true
+}
+
+cache_target_dir() {
+  case "$1" in
+    setup_node_toolchain) printf '%s' "${BUILDKITE_CACHE_ROOT}/mise/installs/node" ;;
+    setup_node_pnpm) printf '%s' "${BUILDKITE_CACHE_ROOT}/pnpm/store" ;;
+    setup_node_*) printf '%s' "${BUILDKITE_CACHE_ROOT}/${1#setup_node_}" ;;
+  esac
+}
+
+# Restores the selected caches. A failed restore doesn't fail the job: the
+# agent may have deleted or partly extracted a target, so empty them instead.
+restore_buildkite_cache() {
+  local -a name_args=()
+  local name
+  local dir
+
+  for name in "${CACHE_NAMES[@]}"; do
+    name_args+=(--name "$name")
+  done
+
+  echo "Restoring Node caches from Buildkite Cache: ${CACHE_NAMES[*]}"
+  if ! (cd "$BUILDKITE_CACHE_ROOT" && buildkite-agent cache restore --cache-config-file "$CACHE_CONFIG_FILE" "${name_args[@]}"); then
+    echo "Buildkite Cache restore failed; starting the Node caches cold" >&2
+    for name in "${CACHE_NAMES[@]}"; do
+      dir="$(cache_target_dir "$name")"
+      chmod -R u+w "$dir" 2>/dev/null || true
+      rm -rf "$dir"
+      mkdir -p "$dir"
+    done
+  fi
+}
+
+# Puts pnpm or Yarn on the PATH with Corepack when the project uses one and
+# it isn't on the PATH already. Node 25 and later don't ship Corepack, so
+# setup-node installs it with npm then.
+setup_package_manager() {
+  local corepack
+
+  case "$PACKAGE_MANAGER" in
+    pnpm|yarn) ;;
+    *) return ;;
+  esac
+  if command -v "$PACKAGE_MANAGER" >/dev/null 2>&1; then
+    echo "Using ${PACKAGE_MANAGER} from the PATH: $(command -v "$PACKAGE_MANAGER")"
+    return
+  fi
+
+  if command -v corepack >/dev/null 2>&1; then
+    corepack="$(command -v corepack)"
+  else
+    echo "Installing Corepack with npm: this Node doesn't include it"
+    npm install --global --silent --no-audit --no-fund --prefix "${PLUGIN_ROOT}/corepack" corepack
+    corepack="${PLUGIN_ROOT}/corepack/bin/corepack"
+  fi
+
+  mkdir -p "${PLUGIN_ROOT}/bin"
+  "$corepack" enable --install-directory "${PLUGIN_ROOT}/bin" "$PACKAGE_MANAGER"
+  export_value COREPACK_ENABLE_DOWNLOAD_PROMPT 0
+  export_value PATH "${PLUGIN_ROOT}/bin:${PATH}"
+  echo "Using ${PACKAGE_MANAGER} through Corepack ${PACKAGE_MANAGER_SPEC:+(${PACKAGE_MANAGER_SPEC})}"
+}
+
+main() {
+  local candidate_lock_hash
+
+  resolve_directories
+  PLATFORM="$(detect_platform)"
+  decide_buildkite_cache
+  resolve_plugin_root_and_mise_dir
+  setup_mise
+
+  resolve_node_version
+  NODE_FROM_PATH=false
+  if node_on_path_matches; then
+    NODE_FROM_PATH=true
+    NODE_VERSION="$(node --version)"
+    NODE_VERSION="${NODE_VERSION#v}"
+    echo "Using Node ${NODE_VERSION} from the PATH: $(command -v node)${NODE_VERSION_SOURCE:+ (${NODE_VERSION_SOURCE} asks for it)}"
+  elif [ -z "$NODE_VERSION" ]; then
+    NODE_VERSION=lts
+    NODE_VERSION_SOURCE="no version file and no node on the PATH"
+  fi
+  NODE_MISE_TARGET="${NODE_MISE_TARGET:-node@${NODE_VERSION}}"
+
+  detect_package_manager
+  select_package_cache
+  select_toolchain_cache
+
+  CACHE_NAMES=()
+  if [ "$TOOLCHAIN_CACHED" = true ]; then
+    CACHE_NAMES+=(setup_node_toolchain)
+  fi
+  if [ -n "$PACKAGE_CACHE_NAME" ]; then
+    CACHE_NAMES+=("$PACKAGE_CACHE_NAME")
+  fi
+
+  if [ "${#CACHE_NAMES[@]}" -gt 0 ]; then
+    candidate_lock_hash=""
+    if [ -n "$LOCKFILE" ]; then
+      candidate_lock_hash="$(short_sha256 < "$LOCKFILE")"
+    fi
+    export SETUP_NODE_VERSION="$NODE_VERSION" SETUP_NODE_PLATFORM="$PLATFORM" SETUP_NODE_LOCK_HASH="$candidate_lock_hash"
+    restore_buildkite_cache
+  fi
+
+  if [ "$NODE_FROM_PATH" = false ]; then
+    echo "Installing Node ${NODE_VERSION} with mise (${NODE_VERSION_SOURCE})"
+    run_mise install "$NODE_MISE_TARGET"
+    apply_shell_exports "$(run_mise env --shell bash "$NODE_MISE_TARGET")"
+  fi
+
+  export_value MISE_DATA_DIR "$MISE_DIR"
+  export_value MISE_TRUSTED_CONFIG_PATHS "$CHECKOUT_DIRECTORY"
+  export_value MISE_YES 1
+  if [ -n "$(plugin_cfg mise-version)" ]; then
+    export_value PATH "$(dirname "$MISE_BINARY"):${PATH}"
+  fi
+  if [ "$BUILDKITE_CACHE_ENABLED" = true ] && [ "$NODE_FROM_PATH" = false ] &&
+    [ "$MISE_DIR" = "${BUILDKITE_CACHE_ROOT}/mise" ] && [ -z "${npm_config_prefix:-}" ]; then
+    # Keep npm install --global out of the Node installs a later job may save,
+    # including when this job reuses one.
+    export_value npm_config_prefix "${PLUGIN_ROOT}/npm-global"
+    export_value PATH "${PLUGIN_ROOT}/npm-global/bin:${PATH}"
+  fi
+  if [ -n "$PACKAGE_CACHE_VAR" ]; then
+    mkdir -p "$PACKAGE_CACHE_DIR"
+    export_value "$PACKAGE_CACHE_VAR" "$PACKAGE_CACHE_VALUE"
+    echo "Using ${PACKAGE_MANAGER} cache ${PACKAGE_CACHE_DIR} (${PACKAGE_CACHE_VAR})"
+  fi
+
+  setup_package_manager
+
+  if [ "${#CACHE_NAMES[@]}" -gt 0 ]; then
+    export_value SETUP_NODE_VERSION "$SETUP_NODE_VERSION"
+    export_value SETUP_NODE_PLATFORM "$SETUP_NODE_PLATFORM"
+    export_value SETUP_NODE_LOCK_HASH "$SETUP_NODE_LOCK_HASH"
+    export_value SETUP_NODE_BUILDKITE_CACHE_DIR "$BUILDKITE_CACHE_ROOT"
+    export_value SETUP_NODE_BUILDKITE_CACHES "${CACHE_NAMES[*]}"
+  fi
+
+  echo "node $(node --version), npm $(npm --version)"
+}
+
+main "$@"

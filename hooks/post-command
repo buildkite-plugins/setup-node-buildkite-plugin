@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Set by pre-command only when it restored caches from Buildkite Cache.
+caches="${SETUP_NODE_BUILDKITE_CACHES:-}"
+if [ -z "$caches" ]; then
+  exit 0
+fi
+
+# A failed command may have left half-written or tampered caches.
+if [ "${BUILDKITE_COMMAND_EXIT_STATUS:-}" != "0" ]; then
+  echo "Skipping Node Buildkite Cache save: the command exited with ${BUILDKITE_COMMAND_EXIT_STATUS:-unknown status}"
+  exit 0
+fi
+
+root="${SETUP_NODE_BUILDKITE_CACHE_DIR:?}"
+config_file="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/buildkite-cache.yml"
+
+echo "~~~ :nodejs: Save Node caches to Buildkite Cache"
+
+# A package cache has no packages when the command didn't install any, and
+# an entry without them under this lockfile's key would stop later jobs from
+# saving a full one. Check where each keeps packages: npm writes logs to its
+# cache directory even when it installs nothing.
+name_args=()
+for name in $caches; do
+  case "$name" in
+    setup_node_toolchain) dir="${root}/mise/installs/node" ;;
+    setup_node_npm) dir="${root}/npm/_cacache" ;;
+    setup_node_pnpm) dir="${root}/pnpm/store" ;;
+    setup_node_yarn) dir="${root}/yarn/cache" ;;
+  esac
+  if [ -z "$(ls -A "$dir" 2>/dev/null)" ]; then
+    echo "Not saving ${name}: ${dir} is empty"
+    continue
+  fi
+  name_args+=(--name "$name")
+done
+if [ "${#name_args[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+# The agent keeps a hook's working directory for later hooks and artifact
+# uploads, so change it only in a subshell. A failed save doesn't fail the job.
+if ! (cd "$root" && buildkite-agent cache save --cache-config-file "$config_file" "${name_args[@]}"); then
+  echo "Buildkite Cache save failed; the next job starts from the previous entry" >&2
+fi
