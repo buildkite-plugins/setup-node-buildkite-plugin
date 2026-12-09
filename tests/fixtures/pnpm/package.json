@@ -1,0 +1,5 @@
+{
+  "name": "setup-node-fixture-pnpm",
+  "private": true,
+  "packageManager": "pnpm@12.28.0"
+}

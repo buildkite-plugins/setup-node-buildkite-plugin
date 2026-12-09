@@ -1,0 +1,6 @@
+{
+  "name": "setup-node-fixture-yarn-classic",
+  "private": true,
+  "engines": { "node": "^24.0.0" },
+  "dependencies": { "esbuild": "0.28.2", "eslint": "10.16.0", "jest": "30.5.2", "typescript": "7.0.2" }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "setup-node-fixture-yarn-berry",
+  "private": true,
+  "packageManager": "yarn@4.19.0",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "eslint": "10.16.0",
+    "jest": "30.5.2",
+    "typescript": "7.0.2"
+  }
+}

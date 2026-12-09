@@ -1,0 +1,5 @@
+{
+  "name": "setup-node-fixture-npm",
+  "private": true,
+  "dependencies": { "esbuild": "0.28.2", "eslint": "10.16.0", "jest": "30.5.2", "typescript": "7.0.2" }
+}

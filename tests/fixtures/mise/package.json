@@ -1,0 +1,5 @@
+{
+  "name": "setup-node-fixture-mise",
+  "private": true,
+  "dependencies": { "semver": "7.7.3" }
+}

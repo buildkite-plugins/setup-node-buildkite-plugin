@@ -1,0 +1,169 @@
+steps:
+  - label: ":shell: Tests"
+    plugins:
+      - plugin-tester#v2.0.0:
+          folders:
+            - tests
+
+  - label: ":sparkles: Lint"
+    plugins:
+      - plugin-linter#v4.1.0:
+          id: setup-node
+
+  - label: ":shell: Shellcheck"
+    plugins:
+      - shellcheck#v1.4.0:
+          files:
+            - hooks/**
+            - tests/*.bats
+
+  # Smoke tests on Buildkite hosted agents, where Buildkite Cache is on by
+  # default. Each checks behavior that holds whether its cache is cold or warm,
+  # and times the install so cold, warm, and uncached builds can be compared.
+
+  # .nvmrc asks for 24, which the hosted image already has.
+  - label: ":npm: Smoke: npm"
+    command:
+      - "cd tests/fixtures/npm"
+      - 'test "$${SETUP_NODE_BUILDKITE_CACHES}" = setup_node_npm'
+      - 'test "$$(npm config get cache)" = "$${SETUP_NODE_BUILDKITE_CACHE_DIR}/npm"'
+      - "time npm ci --no-audit --no-fund"
+      - "npx tsc --version"
+    plugins:
+      - ./:
+          dir: tests/fixtures/npm
+
+  - label: ":npm: Smoke: npm without Buildkite Cache"
+    command:
+      - "cd tests/fixtures/npm"
+      - 'test -z "$${SETUP_NODE_BUILDKITE_CACHES:-}"'
+      - "time npm ci --no-audit --no-fund"
+    plugins:
+      - ./:
+          dir: tests/fixtures/npm
+          buildkite-cache: false
+
+  # A workspace package as dir: the lockfile and packageManager come from the
+  # workspace root. .node-version asks for 26, which mise installs, and which
+  # has no Corepack, so setup-node installs Corepack to provide pnpm.
+  - label: ":pnpm: Smoke: pnpm workspace"
+    command:
+      - "cd tests/fixtures/pnpm"
+      - 'node --version | grep -q "^v26\."'
+      - 'test "$$(pnpm --version)" = 12.28.0'
+      - 'test "$${SETUP_NODE_BUILDKITE_CACHES}" = setup_node_pnpm'
+      - 'case "$$(pnpm store path)" in "$${SETUP_NODE_BUILDKITE_CACHE_DIR}/pnpm/store"/*) ;; *) pnpm store path; exit 1 ;; esac'
+      - "time pnpm install --frozen-lockfile"
+      - "pnpm --filter web exec tsc --version"
+    plugins:
+      - ./:
+          dir: tests/fixtures/pnpm/packages/web
+
+  - label: ":pnpm: Smoke: pnpm without Buildkite Cache"
+    command:
+      - "cd tests/fixtures/pnpm"
+      - "time pnpm install --frozen-lockfile"
+    plugins:
+      - ./:
+          dir: tests/fixtures/pnpm/packages/web
+          buildkite-cache: false
+
+  - label: ":yarn: Smoke: Yarn 4"
+    command:
+      - "cd tests/fixtures/yarn-berry"
+      - 'test "$$(yarn --version)" = 4.19.0'
+      - 'test "$$(yarn config get cacheFolder)" = "$${SETUP_NODE_BUILDKITE_CACHE_DIR}/yarn/cache"'
+      - "time yarn install --immutable"
+      - "yarn tsc --version"
+    plugins:
+      - ./:
+          dir: tests/fixtures/yarn-berry
+
+  - label: ":yarn: Smoke: Yarn 4 without Buildkite Cache"
+    command:
+      - "cd tests/fixtures/yarn-berry"
+      - "time yarn install --immutable"
+    plugins:
+      - ./:
+          dir: tests/fixtures/yarn-berry
+          buildkite-cache: false
+
+  # engines.node is ^24.0.0; no packageManager, so Corepack's Yarn 1, whose
+  # cache isn't worth restoring.
+  - label: ":yarn: Smoke: Yarn 1"
+    command:
+      - "cd tests/fixtures/yarn-classic"
+      - 'yarn --version | grep -q "^1\."'
+      - 'test -z "$${SETUP_NODE_BUILDKITE_CACHES:-}"'
+      - "yarn install --frozen-lockfile"
+    plugins:
+      - ./:
+          dir: tests/fixtures/yarn-classic
+
+  # Parallel jobs and matrix jobs with different Node versions share the
+  # lockfile's package cache. The check step compares what each job got.
+  - label: ":npm: Smoke: parallel %n of %t"
+    key: smoke-parallel
+    parallelism: 3
+    command:
+      - 'buildkite-agent meta-data set "smoke-parallel-$${BUILDKITE_PARALLEL_JOB}" "$${SETUP_NODE_BUILDKITE_CACHES} $${SETUP_NODE_PLATFORM} $${SETUP_NODE_LOCK_HASH}"'
+      - "cd tests/fixtures/npm && npm ci --no-audit --no-fund"
+    plugins:
+      - ./:
+          dir: tests/fixtures/npm
+
+  - label: ":npm: Smoke: matrix Node {{matrix}}"
+    key: smoke-matrix
+    matrix: ["24", "26"]
+    command:
+      - 'node --version | grep -q "^v{{matrix}}\."'
+      - 'buildkite-agent meta-data set "smoke-matrix-{{matrix}}" "$${SETUP_NODE_BUILDKITE_CACHES} $${SETUP_NODE_PLATFORM} $${SETUP_NODE_LOCK_HASH}"'
+      - "cd tests/fixtures/npm && npm ci --no-audit --no-fund"
+    plugins:
+      - ./:
+          dir: tests/fixtures/npm
+          version: "{{matrix}}"
+
+  - label: ":npm: Smoke: shared cache keys"
+    depends_on: [smoke-parallel, smoke-matrix]
+    command:
+      - 'for k in parallel-0 parallel-1 parallel-2 matrix-24 matrix-26; do buildkite-agent meta-data get "smoke-$${k}"; echo; done | sed "/^$$/d" | tee keys'
+      - 'test "$$(sort -u keys | wc -l)" -eq 1'
+      - 'grep -q "^setup_node_npm " keys'
+
+  # Node from the mise plugin's config is already on the PATH, so setup-node
+  # neither installs it nor caches a toolchain.
+  - label: ":nodejs: Smoke: mise plugin, then setup-node"
+    command:
+      - 'node --version | grep -q "^v22\."'
+      - "cd tests/fixtures/mise && npm ci --no-audit --no-fund"
+    plugins:
+      - mise#v1.1.6:
+          dir: tests/fixtures/mise
+      - ./:
+          dir: tests/fixtures/mise
+
+  # Without MISE_DATA_DIR, setup-node installs Node into its own cache root
+  # and caches the toolchain. npm install --global must land outside it.
+  - label: ":nodejs: Smoke: toolchain cache and npm install --global"
+    env:
+      MISE_DATA_DIR: ""
+    command:
+      - 'test "$${SETUP_NODE_BUILDKITE_CACHES}" = "setup_node_toolchain setup_node_npm"'
+      - 'node --version | grep -q "^v22\."'
+      - "npm install --global --no-audit --no-fund semver@7.7.3"
+      - 'test "$$(command -v semver)" = "$${SETUP_NODE_BUILDKITE_CACHE_DIR}/npm-global/bin/semver"'
+      - 'test ! -e "$$(dirname "$$(command -v node)")/semver"'
+    plugins:
+      - ./:
+          dir: tests/fixtures/npm
+          version: "22"
+
+  - label: ":nodejs: Smoke: mise-version"
+    command:
+      - 'mise --version | grep -q "^2026.12.5 "'
+      - 'node --version | grep -q "^v24\."'
+    plugins:
+      - ./:
+          dir: tests/fixtures/npm
+          mise-version: 2026.12.5
